@@ -5,7 +5,7 @@
 //! https://github.com/rust-lang/cargo/blob/master/src/cargo/sources/git/utils.rs
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, format_err};
 use git2::build::RepoBuilder;
@@ -90,14 +90,108 @@ pub fn init_test_repo(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn open_or_clone(
+/// Cross-process lock for one shared package-index checkout.
+///
+/// The lock file lives next to the checkout (`<checkout>.lock`), not inside
+/// it. `open_or_clone` deletes the checkout when it cannot be opened, which
+/// would remove a lock stored in that directory and release it.
+#[must_use = "the package index stays locked only while this value is alive"]
+pub(crate) struct IndexLock {
+    _file: fs_err::File,
+}
+
+impl IndexLock {
+    /// Block until this process exclusively owns the checkout at `index_path`.
+    pub(crate) fn exclusive(index_path: &Path) -> anyhow::Result<Self> {
+        Self::acquire(index_path, true)
+    }
+
+    /// Block until this process can read the checkout at `index_path`.
+    ///
+    /// Shared locks run alongside other readers and wait for an exclusive lock
+    /// to be released, so one install can read package files while another is
+    /// not cloning or fetching.
+    pub(crate) fn shared(index_path: &Path) -> anyhow::Result<Self> {
+        Self::acquire(index_path, false)
+    }
+
+    fn acquire(index_path: &Path, exclusive: bool) -> anyhow::Result<Self> {
+        let lock_path = index_lock_path(index_path);
+        if let Some(parent) = lock_path.parent() {
+            fs_err::create_dir_all(parent)?;
+        }
+
+        // Read and write so the same file supports both shared and exclusive locks.
+        let file = fs_err::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .with_context(|| {
+                format!("failed to open package index lock {}", lock_path.display())
+            })?;
+
+        let locked = if exclusive {
+            file.file().try_lock()
+        } else {
+            file.file().try_lock_shared()
+        };
+
+        match locked {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if exclusive {
+                    log::info!("Waiting for another process to finish using the package index...");
+                }
+
+                let result = if exclusive {
+                    file.file().lock()
+                } else {
+                    file.file().lock_shared()
+                };
+                result.with_context(|| {
+                    format!("failed to lock package index {}", index_path.display())
+                })?;
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| {
+                    format!("failed to lock package index {}", index_path.display())
+                });
+            }
+        }
+
+        Ok(Self { _file: file })
+    }
+}
+
+pub(crate) fn index_lock_path(index_path: &Path) -> PathBuf {
+    let mut name = index_path
+        .file_name()
+        .unwrap_or(std::ffi::OsStr::new("index"))
+        .to_os_string();
+    name.push(".lock");
+    index_path.with_file_name(name)
+}
+
+/// Open the index checkout at `path`, cloning `url` into it when the
+/// directory is not already a repository.
+///
+/// `lock` must be an exclusive `IndexLock` for `path`, held for the whole
+/// call. A failed open deletes `path` before cloning. Without that lock, a
+/// process that arrives mid-clone treats the half-written directory as
+/// corrupt, deletes it, and starts a second clone in the same place.
+pub(crate) fn open_or_clone(
     access_token: Option<String>,
     url: &Url,
     path: &Path,
+    _lock: &IndexLock,
 ) -> anyhow::Result<Repository> {
     let repo = match Repository::open(path) {
         Ok(repo) => repo,
         Err(_) => {
+            // Safe only while the caller holds `lock`: nobody else is writing
+            // this checkout, so deleting a broken one cannot clobber a clone
+            // that is still in progress.
             if let Err(err) = fs_err::remove_dir_all(path) {
                 // If we were unable to remove the directory because it
                 // wasn't found, that's fine! We didn't want it here
@@ -132,12 +226,13 @@ pub fn clone(access_token: Option<String>, url: &Url, into: &Path) -> anyhow::Re
     Ok(repo)
 }
 
-pub fn commit_and_push(
+pub(crate) fn commit_and_push(
     repository: &Repository,
     access_token: Option<String>,
     message: &str,
     index_path: &Path,
     modified_file: &Path,
+    _lock: &IndexLock,
 ) -> anyhow::Result<()> {
     let git_config = git2::Config::open_default()?;
 
@@ -190,7 +285,15 @@ pub fn commit_and_push(
     ref_status
 }
 
-pub fn update_index(access_token: Option<String>, repository: &Repository) -> anyhow::Result<()> {
+/// Fetch `main` and hard-reset the checkout to it.
+///
+/// `lock` must be an exclusive `IndexLock` for this repository. Concurrent
+/// fetches into one working tree corrupt it the same way overlapping clones do.
+pub(crate) fn update_index(
+    access_token: Option<String>,
+    repository: &Repository,
+    _lock: &IndexLock,
+) -> anyhow::Result<()> {
     let git_config = git2::Config::open_default()?;
 
     let mut callbacks = RemoteCallbacks::new();

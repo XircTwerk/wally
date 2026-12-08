@@ -53,7 +53,11 @@ pub struct PackageIndex {
 impl PackageIndex {
     pub fn new(index_url: &Url, access_token: Option<String>) -> anyhow::Result<Self> {
         let path = index_path(index_url)?;
-        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path)?;
+        // Hold the lock across clone and the first fetch. Releasing it in
+        // between would let another process fetch into a checkout this one
+        // is still creating.
+        let lock = git_util::IndexLock::exclusive(&path)?;
+        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path, &lock)?;
 
         let index = Self {
             url: index_url.clone(),
@@ -64,7 +68,7 @@ impl PackageIndex {
             temp_dir: None,
         };
 
-        index.update()?;
+        index.update_unlocked(&lock)?;
         Ok(index)
     }
 
@@ -79,7 +83,8 @@ impl PackageIndex {
     pub fn new_temp(index_url: &Url, access_token: Option<String>) -> anyhow::Result<Self> {
         let temp_dir = tempfile::tempdir()?;
         let path = temp_dir.path().to_owned();
-        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path)?;
+        let lock = git_util::IndexLock::exclusive(&path)?;
+        let repository = git_util::open_or_clone(access_token.clone(), index_url, &path, &lock)?;
 
         let index = Self {
             url: index_url.clone(),
@@ -90,24 +95,32 @@ impl PackageIndex {
             temp_dir: Some(temp_dir),
         };
 
-        index.update()?;
+        index.update_unlocked(&lock)?;
         Ok(index)
     }
 
     pub fn update(&self) -> anyhow::Result<()> {
+        // Take the file lock before the repository mutex. Every other method
+        // uses that order; the reverse deadlocks against publish.
+        let lock = self.lock_exclusive()?;
+        self.update_unlocked(&lock)
+    }
+
+    fn update_unlocked(&self, lock: &git_util::IndexLock) -> anyhow::Result<()> {
         let repository = self.repository.lock().unwrap();
 
         log::info!(
             "Updating package index {}...",
             repository.find_remote("origin")?.url().unwrap()
         );
-        git_util::update_index(self.access_token.clone(), &repository)
+        git_util::update_index(self.access_token.clone(), &repository, lock)
             .with_context(|| format!("could not update package index"))?;
 
         Ok(())
     }
 
     pub fn config(&self) -> anyhow::Result<PackageIndexConfig> {
+        let _lock = self.lock_shared()?;
         let config_path = self.path.join("config.json");
         let contents = fs_err::read_to_string(config_path)?;
         Ok(serde_json::from_str(&contents)?)
@@ -120,6 +133,7 @@ impl PackageIndex {
     /// servers; it's intended for use with local registries or in the
     /// implementation of the registry server itself.
     pub fn publish(&self, manifest: &Manifest) -> anyhow::Result<()> {
+        let lock = self.lock_exclusive()?;
         let repo = self.repository.lock().unwrap();
         let package_path = self.package_path(&manifest.package.name);
 
@@ -145,6 +159,7 @@ impl PackageIndex {
             &format!("Publish {}", manifest.package_id()),
             &self.path,
             &package_path,
+            &lock,
         )?;
 
         // Blow away the cache for this package, since we've now modified the
@@ -157,10 +172,18 @@ impl PackageIndex {
 
     /// Read the list of versions for a package from the index.
     pub fn get_package_metadata(&self, name: &PackageName) -> anyhow::Result<Arc<PackageMetadata>> {
+        if let Some(metadata) = self.package_cache.lock().unwrap().get(name) {
+            return Ok(Arc::clone(metadata));
+        }
+
+        // Lock the checkout before the cache. update/publish take the file
+        // lock and then the cache mutex; holding the cache while waiting for
+        // the file lock would deadlock with them.
+        let _lock = self.lock_shared()?;
         let mut package_cache = self.package_cache.lock().unwrap();
 
-        if package_cache.contains_key(name) {
-            Ok(Arc::clone(&package_cache[name]))
+        if let Some(metadata) = package_cache.get(name) {
+            Ok(Arc::clone(metadata))
         } else {
             let package_path = self.package_path(name);
 
@@ -195,6 +218,11 @@ impl PackageIndex {
 
     /// Read the list of owners for a scope from the index
     pub fn get_scope_owners(&self, scope: &str) -> anyhow::Result<Vec<u64>> {
+        let _lock = self.lock_shared()?;
+        self.read_scope_owners(scope)
+    }
+
+    fn read_scope_owners(&self, scope: &str) -> anyhow::Result<Vec<u64>> {
         let mut path = self.path.clone();
         path.push(scope);
         path.push("owners.json");
@@ -221,6 +249,7 @@ impl PackageIndex {
     /// Similar to publish, this first applies the change to our local copy
     /// and then attempts to push it to the remote index
     pub fn add_scope_owner(&self, scope: &str, owner_id: &u64) -> anyhow::Result<()> {
+        let lock = self.lock_exclusive()?;
         let repo = self.repository.lock().unwrap();
         let mut path = self.path.clone();
 
@@ -230,7 +259,7 @@ impl PackageIndex {
         path.push("owners.json");
 
         {
-            let mut owners = self.get_scope_owners(&scope)?;
+            let mut owners = self.read_scope_owners(scope)?;
             let mut file = OpenOptions::new().write(true).create(true).open(&path)?;
 
             owners.push(*owner_id);
@@ -243,9 +272,18 @@ impl PackageIndex {
             &format!("Add owner for {}/*", scope),
             &self.path,
             &path,
+            &lock,
         )?;
 
         Ok(())
+    }
+
+    fn lock_exclusive(&self) -> anyhow::Result<git_util::IndexLock> {
+        git_util::IndexLock::exclusive(&self.path)
+    }
+
+    fn lock_shared(&self) -> anyhow::Result<git_util::IndexLock> {
+        git_util::IndexLock::shared(&self.path)
     }
 
     fn package_path(&self, name: &PackageName) -> PathBuf {
@@ -281,4 +319,92 @@ fn index_path(index_url: &Url) -> anyhow::Result<PathBuf> {
         .join(ident);
 
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::thread;
+
+    use super::*;
+
+    struct RemoveIndex {
+        checkout: PathBuf,
+    }
+
+    impl Drop for RemoveIndex {
+        fn drop(&mut self) {
+            let lock_path = git_util::index_lock_path(&self.checkout);
+            let _ = fs_err::remove_dir_all(&self.checkout);
+            let _ = fs_err::remove_file(lock_path);
+        }
+    }
+
+    fn open_concurrently(url: &Url, count: usize) -> Result<(), Vec<String>> {
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let url = url.clone();
+            handles.push(thread::spawn(move || {
+                PackageIndex::new(&url, None).map(|_| ())
+            }));
+        }
+
+        let mut errors = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(format!("{err:#}")),
+                Err(_) => errors.push("thread panicked".to_owned()),
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    #[test]
+    fn concurrent_index_opens_do_not_corrupt_the_checkout() {
+        let origin = tempfile::tempdir().unwrap();
+        let registry_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("test-registries/primary-registry/index");
+        fs_err::create_dir_all(origin.path().join("biff")).unwrap();
+        fs_err::copy(
+            registry_root.join("config.json"),
+            origin.path().join("config.json"),
+        )
+        .unwrap();
+        fs_err::copy(
+            registry_root.join("biff/minimal"),
+            origin.path().join("biff/minimal"),
+        )
+        .unwrap();
+        git_util::init_test_repo(origin.path()).unwrap();
+
+        let url = Url::from_directory_path(origin.path()).unwrap();
+        let checkout = index_path(&url).unwrap();
+        let _cleanup = RemoveIndex {
+            checkout: checkout.clone(),
+        };
+
+        // Cold cache: every thread misses `Repository::open` and would otherwise
+        // delete the checkout out from under the others. Warm cache: every thread
+        // fetches into the checkout that the first wave just created.
+        open_concurrently(&url, 6).expect("cold cache");
+        open_concurrently(&url, 6).expect("warm cache");
+
+        let lock_path = git_util::index_lock_path(&checkout);
+        assert!(checkout.join(".git").is_dir());
+        assert!(lock_path.is_file());
+        assert_eq!(lock_path.parent(), checkout.parent());
+        assert!(!lock_path.starts_with(&checkout));
+
+        let index = PackageIndex::new(&url, None).unwrap();
+        let name = PackageName::new("biff", "minimal").unwrap();
+        let metadata = index.get_package_metadata(&name).unwrap();
+        assert_eq!(metadata.versions.len(), 1);
+        assert_eq!(index.config().unwrap().api.host_str(), Some("localhost"));
+    }
 }
